@@ -1,165 +1,430 @@
-﻿using System;
+﻿
+using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
-using System.Text;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
 using System.Threading.Tasks;
 
 class Program
 {
-    // Liste aller verbundenen Clients, abgesichert durch ein Lock-Objekt für Threadsicherheit
-    static List<TcpClient> clients = new List<TcpClient>();
-    static object lockObject = new object();
+    private const int Port = 5000;
 
-    static void Main(string[] args)
+    private static readonly List<ClientConnection> clients = new();
+    private static readonly object lockObject = new();
+
+    static async Task Main()
     {
+        Console.WriteLine("=== TLS-CHAT ===");
         Console.Write("Möchtest du den Server oder Client starten? (s/c): ");
-        string choice = Console.ReadLine()?.ToLower() ?? "";
 
-        if (choice == "s")
+        string? choice = Console.ReadLine()?.Trim().ToLower();
+
+        try
         {
-            StartServer();
+            if (choice == "s")
+                await StartServerAsync();
+            else if (choice == "c")
+                await StartClientAsync();
+            else
+                Console.WriteLine("Ungültige Eingabe.");
         }
-        else if (choice == "c")
+        catch (Exception ex)
         {
-            StartClient();
+            Console.WriteLine($"Fehler: {ex}");
         }
     }
 
-    // ==================== SERVER-LOGIK ====================
-    static void StartServer()
+    // =========================
+    // SERVER
+    // =========================
+
+    static async Task StartServerAsync()
     {
-        TcpListener listener = new TcpListener(IPAddress.Any, 5000);
-        listener.Start();
-        Console.WriteLine("Gestartet auf Port 5000. Warte auf Clients...");
+        string certificatePath = Path.Combine("..", "zertifikat.crt");
+        string privateKeyPath = Path.Combine("..", "private.key");
 
-        // Eingehende Verbindungen kontinuierlich im Hintergrund annehmen
-        _ = Task.Run(async () =>
+        if (!File.Exists(certificatePath) || !File.Exists(privateKeyPath))
         {
-            while (true)
-            {
-                TcpClient client = await listener.AcceptTcpClientAsync();
-                
-                lock (lockObject)
-                {
-                    clients.Add(client);
-                }
-                Console.WriteLine("[Server] Neuer Client verbunden!");
+            Console.WriteLine("Zertifikat oder privater Schlüssel wurde nicht gefunden.");
+            return;
+        }
 
-                // Empfangsschleife für diesen spezifischen Client starten
-                _ = HandleClientAsync(client);
-            }
-        });
+        // PEM-Zertifikat und privaten Schlüssel laden
+        using X509Certificate2 pemCertificate =
+            X509Certificate2.CreateFromPemFile(
+                certificatePath,
+                privateKeyPath
+            );
 
-        // Der Server selbst kann auch Nachrichten in die Konsole tippen und senden
+        // Zertifikat in das PFX-Format exportieren
+        byte[] pfxData = pemCertificate.Export(X509ContentType.Pfx);
+
+        // PFX ohne EphemeralKeySet laden
+        using X509Certificate2 serverCertificate =
+            X509CertificateLoader.LoadPkcs12(
+                pfxData,
+                null,
+                X509KeyStorageFlags.Exportable
+            );
+
+        if (!serverCertificate.HasPrivateKey)
+        {
+            Console.WriteLine("[SERVER] Zertifikat besitzt keinen privaten Schlüssel.");
+            return;
+        }
+
+        TcpListener listener = new TcpListener(IPAddress.Any, Port);
+        listener.Start();
+
+        Console.WriteLine($"[SERVER] Server läuft auf Port {Port}.");
+        Console.WriteLine("[SERVER] Warte auf Clients ...");
+
         while (true)
         {
-            string message = Console.ReadLine();
-            if (!string.IsNullOrEmpty(message))
-            {
-                Broadcast($"Server: {message}", null);
-            }
+            TcpClient tcpClient = await listener.AcceptTcpClientAsync();
+
+            _ = HandleClientAsync(tcpClient, serverCertificate);
         }
     }
 
-    // Empfängt Nachrichten von einem Client und verteilt sie an alle anderen
-    static async Task HandleClientAsync(TcpClient client)
+    static async Task HandleClientAsync(
+        TcpClient tcpClient,
+        X509Certificate2 certificate)
     {
-        NetworkStream stream = client.GetStream();
-        byte[] buffer = new byte[1024];
+        ClientConnection? connection = null;
+
+        try
+        {
+            SslStream sslStream = new SslStream(
+                tcpClient.GetStream(),
+                false
+            );
+
+            await sslStream.AuthenticateAsServerAsync(
+                new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    EnabledSslProtocols =
+                        SslProtocols.Tls12 | SslProtocols.Tls13
+                }
+            );
+
+            connection = new ClientConnection(
+                tcpClient,
+                sslStream,
+                true
+            );
+
+            lock (lockObject)
+            {
+                clients.Add(connection);
+            }
+
+            Console.WriteLine(
+                $"[SERVER] Client verbunden: {tcpClient.Client.RemoteEndPoint}"
+            );
+
+            Console.WriteLine(
+                $"[TLS] Verschlüsselung: {sslStream.SslProtocol}"
+            );
+
+            await ReceiveMessagesAsync(connection);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[SERVER] Verbindungsfehler: {ex}");
+        }
+        finally
+        {
+            if (connection != null)
+            {
+                lock (lockObject)
+                {
+                    clients.Remove(connection);
+                }
+
+                connection.Dispose();
+            }
+            else
+            {
+                tcpClient.Dispose();
+            }
+
+            Console.WriteLine("[SERVER] Client getrennt.");
+        }
+    }
+
+    // =========================
+    // CLIENT
+    // =========================
+
+    static async Task StartClientAsync()
+    {
+        string certificatePath = Path.Combine("..", "zertifikat.crt");
+
+        if (!File.Exists(certificatePath))
+        {
+            Console.WriteLine("Zertifikat wurde nicht gefunden.");
+            return;
+        }
+
+        // Client lädt nur das öffentliche Zertifikat
+        using X509Certificate2 expectedCertificate =
+            X509Certificate2.CreateFromPem(
+                File.ReadAllText(certificatePath)
+            );
+
+        Console.Write("Gib die IP-Adresse des Servers ein: ");
+        string serverIp = Console.ReadLine()?.Trim() ?? "127.0.0.1";
+
+        using TcpClient tcpClient = new TcpClient();
+
+        await tcpClient.ConnectAsync(serverIp, Port);
+
+        SslStream sslStream = new SslStream(
+            tcpClient.GetStream(),
+            false,
+            (sender, certificate, chain, errors) =>
+                ValidateServerCertificate(
+                    certificate,
+                    expectedCertificate,
+                    errors
+                )
+        );
+
+        await sslStream.AuthenticateAsClientAsync(
+            new SslClientAuthenticationOptions
+            {
+                TargetHost = serverIp,
+                EnabledSslProtocols =
+                    SslProtocols.Tls12 | SslProtocols.Tls13
+            }
+        );
+
+        Console.WriteLine("[CLIENT] TLS-Verbindung erfolgreich!");
+        Console.WriteLine($"[CLIENT] Verschlüsselung: {sslStream.SslProtocol}");
+        Console.WriteLine("Nachrichten eingeben. Mit /quit beenden.");
+
+        using ClientConnection connection = new ClientConnection(
+            tcpClient,
+            sslStream,
+            false
+        );
+
+        Task receiveTask = ReceiveMessagesAsync(connection);
 
         try
         {
             while (true)
             {
-                int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
-                if (bytesRead == 0) break; // Client hat die Verbindung getrennt
+                string? message = Console.ReadLine();
 
-                string message = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                Console.WriteLine($"Empfangen: {message}");
+                if (message == null)
+                    break;
 
-                // Nachricht an alle Clients weiterleiten
-                Broadcast(message, client);
+                if (message.Equals("/quit", StringComparison.OrdinalIgnoreCase))
+                    break;
+
+                if (string.IsNullOrWhiteSpace(message))
+                    continue;
+
+                await connection.SendAsync(message);
             }
-        }
-        catch (Exception)
-        {
-            // Verbindungsfehler abfangen
         }
         finally
         {
-            lock (lockObject)
+            connection.Dispose();
+        }
+
+        await receiveTask;
+    }
+
+    // =========================
+    // ZERTIFIKAT PRÜFEN
+    // =========================
+
+    static bool ValidateServerCertificate(
+        X509Certificate? certificate,
+        X509Certificate2 expectedCertificate,
+        SslPolicyErrors errors)
+    {
+        if (certificate == null)
+        {
+            Console.WriteLine("[TLS] Server hat kein Zertifikat gesendet.");
+            return false;
+        }
+
+        using X509Certificate2 receivedCertificate =
+            new X509Certificate2(certificate);
+
+        bool sameCertificate =
+            receivedCertificate.RawData.SequenceEqual(
+                expectedCertificate.RawData
+            );
+
+        if (!sameCertificate)
+        {
+            Console.WriteLine("[TLS] Falsches Serverzertifikat!");
+            return false;
+        }
+
+        DateTime now = DateTime.UtcNow;
+
+        if (now < receivedCertificate.NotBefore.ToUniversalTime() ||
+            now > receivedCertificate.NotAfter.ToUniversalTime())
+        {
+            Console.WriteLine("[TLS] Zertifikat ist ungültig.");
+            return false;
+        }
+
+        if ((errors & SslPolicyErrors.RemoteCertificateNameMismatch) != 0 ||
+            (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0)
+        {
+            Console.WriteLine("[TLS] Zertifikatsname stimmt nicht überein.");
+            return false;
+        }
+
+        // Selbstsigniertes Zertifikat:
+        // Exakter Zertifikatsvergleich ersetzt die normale Vertrauenskette.
+        Console.WriteLine("[TLS] Serverzertifikat erfolgreich geprüft.");
+
+        return true;
+    }
+
+    // =========================
+    // NACHRICHTEN EMPFANGEN
+    // =========================
+
+    static async Task ReceiveMessagesAsync(ClientConnection connection)
+    {
+        try
+        {
+            while (true)
             {
-                clients.Remove(client);
+                string? message = await connection.Reader.ReadLineAsync();
+
+                if (message == null)
+                    break;
+
+                if (connection.OwnsTcpClient)
+                {
+                    Console.WriteLine(message);
+                    await BroadcastAsync(message);
+                }
+                else
+                {
+                    Console.WriteLine(message);
+                }
             }
-            client.Close();
-            Console.WriteLine("[Server] Ein Client hat die Verbindung getrennt.");
+        }
+        catch (ObjectDisposedException)
+        {
+            // Verbindung wurde beendet.
+        }
+        catch (IOException)
+        {
+            // Verbindung wurde unterbrochen.
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[CHAT] Empfangsfehler: {ex.Message}");
         }
     }
 
-    // Verteilt eine Nachricht an alle verbundenen Clients
-    static void Broadcast(string message, TcpClient senderClient)
+    // =========================
+    // NACHRICHTEN VERTEILEN
+    // =========================
+
+    static async Task BroadcastAsync(string message)
     {
-        byte[] data = Encoding.UTF8.GetBytes(message);
+        List<ClientConnection> connectedClients;
+
         lock (lockObject)
         {
-            foreach (var client in clients)
-            {
-                try
-                {
-                    NetworkStream stream = client.GetStream();
-                    stream.Write(data, 0, data.Length);
-                }
-                catch
-                {
-                    // Fehler beim Senden an einzelne inaktive Clients ignorieren
-                }
-            }
+            connectedClients = new List<ClientConnection>(clients);
         }
-    }
 
-    // ==================== CLIENT-LOGIK ====================
-    static void StartClient()
-    {
-        Console.Write("Gib die IP-Adresse des Servers ein (z.B. 127.0.0.1): ");
-        string ip = Console.ReadLine() ?? "127.0.0.1";
-
-        TcpClient client = new TcpClient();
-        client.Connect(ip, 5000);
-        Console.WriteLine("Verbunden mit dem Server! Du kannst jetzt schreiben:");
-
-        NetworkStream stream = client.GetStream();
-
-        // Task zum kontinuierlichen Empfangen von Nachrichten des Servers
-        _ = Task.Run(async () =>
+        foreach (ClientConnection client in connectedClients)
         {
-            byte[] buffer = new byte[1024];
             try
             {
-                while (true)
-                {
-                    int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
-                    if (bytesRead == 0) break;
-
-                    string message = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                    Console.WriteLine($"\n> {message}");
-                }
+                await client.SendAsync(message);
             }
             catch
             {
-                Console.WriteLine("Verbindung zum Server verloren.");
+                Console.WriteLine("[SERVER] Nachricht konnte nicht gesendet werden.");
             }
-        });
+        }
+    }
 
-        // Hauptschleife zum Senden von Nachrichten an den Server
-        while (true)
+    // =========================
+    // CLIENT-VERBINDUNG
+    // =========================
+
+    class ClientConnection : IDisposable
+    {
+        public TcpClient TcpClient { get; }
+        public SslStream SslStream { get; }
+        public StreamReader Reader { get; }
+        private StreamWriter Writer { get; }
+
+        public bool OwnsTcpClient { get; }
+
+        private readonly SemaphoreSlim sendLock = new(1, 1);
+        private bool disposed;
+
+        public ClientConnection(
+            TcpClient tcpClient,
+            SslStream sslStream,
+            bool ownsTcpClient)
         {
-            string input = Console.ReadLine();
-            if (!string.IsNullOrEmpty(input))
+            TcpClient = tcpClient;
+            SslStream = sslStream;
+            OwnsTcpClient = ownsTcpClient;
+
+            Reader = new StreamReader(sslStream);
+
+            Writer = new StreamWriter(sslStream)
             {
-                byte[] data = Encoding.UTF8.GetBytes(input);
-                stream.Write(data, 0, data.Length);
+                AutoFlush = true
+            };
+        }
+
+        public async Task SendAsync(string message)
+        {
+            await sendLock.WaitAsync();
+
+            try
+            {
+                await Writer.WriteLineAsync(message);
             }
+            finally
+            {
+                sendLock.Release();
+            }
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+                return;
+
+            disposed = true;
+
+            Reader.Dispose();
+            Writer.Dispose();
+            SslStream.Dispose();
+
+            if (OwnsTcpClient)
+                TcpClient.Dispose();
+
+            sendLock.Dispose();
         }
     }
 }

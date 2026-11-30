@@ -14,11 +14,11 @@
   "project": {
     "version": "1.0.0",
     "restore": {
-      "projectUniqueName": "C:\\Users\\winke\\OneDrive\\Dokumente\\HTL\\5BHITS\\SWE\\2026-11-09\\ChatServer\\ChatServer.csproj",
+      "projectUniqueName": "C:\\Users\\winke\\OneDrive\\Dokumente\\HTL\\5BHITS\\SWE\\2026-11-30\\19-ChatClient-lwin\\ChatServer\\ChatServer.csproj",
       "projectName": "ChatServer",
-      "projectPath": "C:\\Users\\winke\\OneDrive\\Dokumente\\HTL\\5BHITS\\SWE\\2026-11-09\\ChatServer\\ChatServer.csproj",
+      "projectPath": "C:\\Users\\winke\\OneDrive\\Dokumente\\HTL\\5BHITS\\SWE\\2026-11-30\\19-ChatClient-lwin\\ChatServer\\ChatServer.csproj",
       "packagesPath": "C:\\Users\\winke\\.nuget\\packages\\",
-      "outputPath": "C:\\Users\\winke\\OneDrive\\Dokumente\\HTL\\5BHITS\\SWE\\2026-11-09\\ChatServer\\obj\\",
+      "outputPath": "C:\\Users\\winke\\OneDrive\\Dokumente\\HTL\\5BHITS\\SWE\\2026-11-30\\19-ChatClient-lwin\\ChatServer\\obj\\",
       "projectStyle": "PackageReference",
       "fallbackFolders": [
         "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"
